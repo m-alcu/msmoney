@@ -86,18 +86,11 @@ void drawUI(App& a) {
     ImGui::TextColored(C_DIM, "personal finances");
     ImGui::SameLine();
     {
-        // global actions: store each Finect asset's price history in the database,
-        // then record today's position for the Timeline chart
-        float btnW = 120.0f, histW = 130.0f, gap = 8.0f;
+        // global action: record today's position for the Timeline chart
+        float btnW = 120.0f, gap = 8.0f;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x -
-                             histW - gap - btnW - gap);
+                             btnW - gap);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5);
-        if (ImGui::Button("Save Prices", ImVec2(histW, 0))) exportPriceHistories(a);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Download each Finect-priced asset's full daily NAV history into\n"
-                "the database, for assets that don't have one stored yet");
-        ImGui::SameLine();
         bool existed = false;
         for (auto& s : a.pf.snapshots) existed |= s.date == todayStr();
         if (AccentButton("Snapshot", C_BLUE, C_DARK, ImVec2(btnW, 0))) {

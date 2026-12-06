@@ -110,38 +110,6 @@ static void fetchAllAssetPrices(App& a) {
     setStatus(a, status);
 }
 
-// one-shot per asset: downloads its full daily NAV history from Finect into
-// the database so the Hist Prices tab can read it back without hitting the
-// network again. Only assets priced via a Finect URL are covered - Yahoo (the
-// ISIN-only fallback) isn't queried for history here. Never overwrites a
-// history that's already stored, so this is safe to click repeatedly.
-void exportPriceHistories(App& a) {
-    int created = 0, skipped = 0;
-    std::vector<std::string> failures;
-    for (auto& as : a.pf.assets) {
-        std::string key = historyKey(as.isin);
-        if (key.empty() || as.url.find("finect") == std::string::npos) continue;
-        if (hasPriceHistory(a.path, key)) {
-            skipped++;
-            continue;
-        }
-        std::string error;
-        if (!writeFullHistory(a.path, key, as.url, &error)) {
-            failures.push_back(as.name + ": " + error);
-            continue;
-        }
-        created++;
-    }
-    std::string status = "Saved " + std::to_string(created) + " price histor" +
-                         (created == 1 ? "y" : "ies");
-    if (skipped) status += ", " + std::to_string(skipped) + " already up to date";
-    if (!failures.empty()) {
-        status += ", " + std::to_string(failures.size()) + " failed: ";
-        for (size_t i = 0; i < failures.size(); i++) status += (i ? "; " : "") + failures[i];
-    }
-    setStatus(a, status);
-}
-
 // ---- global position tab ---------------------------------------------------
 struct SRow {
     std::string name;
@@ -870,7 +838,7 @@ void tabTimeline(App& a) {
 // ---- hist prices tab ---------------------------------------------------------
 
 // makes sure a.histSeries holds `as`'s full price history, fetching it from
-// Finect (and storing it in the database, same as Save Prices) the first time
+// Finect (and storing it in the database) the first time
 // an asset without a stored history is selected. No-op once loaded - this is a
 // blocking network call on a cache miss, so it must only run on selection
 // change, not every frame. a.histError is set instead on failure.

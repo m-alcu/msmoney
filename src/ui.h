@@ -97,7 +97,6 @@ void tabMovements(App& a);
 void tabInvest(App& a);
 void tabTimeline(App& a);
 void tabHistPrices(App& a);
-void exportPriceHistories(App& a);  // one-shot Finect NAV history export (tabs.cpp)
 
 // ---- shell (ui.cpp) ----------------------------------------------------------
 void drawUI(App& a);  // full-window UI: header, tab bar, status bar, modals
