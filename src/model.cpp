@@ -168,13 +168,8 @@ std::string fmtNum(double v, int dec) {
     return buf;
 }
 
-// ---- persistence: simple '|'-separated line format ----
-
-static std::string clean(std::string s) {
-    for (auto& c : s)
-        if (c == '|' || c == '\n') c = '/';
-    return s;
-}
+// ---- legacy text format (msmoney.dat), read only for the one-time import ----
+// into SQLite (store.cpp). '|'-separated lines: ACCOUNT, TX, ASSET, ATX, SNAP.
 
 static std::vector<std::string> split(const std::string& line) {
     std::vector<std::string> out;
@@ -184,37 +179,7 @@ static std::vector<std::string> split(const std::string& line) {
     return out;
 }
 
-bool Portfolio::save(const std::string& path) const {
-    std::ofstream f(path);
-    if (!f) return false;
-    f << "# msmoney data file\n";
-    for (const auto& a : accounts) {
-        f << "ACCOUNT|" << a.id << '|' << clean(a.name) << '|' << (int)a.type
-          << '|' << fmtNum(a.initial, 2) << '|' << fmtNum(a.rate, 3) << '|' << a.since
-          << '\n';
-        for (const auto& t : a.txs)
-            f << "TX|" << a.id << '|' << t.date << '|' << clean(t.desc)
-              << '|' << fmtNum(t.amount, 2) << '\n';
-    }
-    for (const auto& s : assets) {
-        f << "ASSET|" << s.id << '|' << clean(s.name) << '|' << (int)s.type
-          << '|' << fmtNum(s.units, 4) << '|' << fmtNum(s.avgPrice, 4)
-          << '|' << fmtNum(s.price, 4) << '|' << clean(s.isin) << '|' << clean(s.url)
-          << '|' << fmtNum(s.equityPct, 2) << '|' << fmtNum(s.longFixedPct, 2) << '|'
-          << fmtNum(s.shortFixedPct, 2) << '|' << fmtNum(s.commodityPct, 2) << '|'
-          << fmtNum(s.otherPct, 2) << '|' << s.priceDate << '\n';
-        for (const auto& t : s.txs)
-            f << "ATX|" << s.id << '|' << t.date << '|' << fmtNum(t.units, 4) << '|'
-              << fmtNum(t.price, 4) << '\n';
-    }
-    for (const auto& s : snapshots)
-        f << "SNAP|" << s.date << '|' << fmtNum(s.cash, 2) << '|' << fmtNum(s.bank, 2)
-          << '|' << fmtNum(s.deposits, 2) << '|' << fmtNum(s.stocks, 2) << '|'
-          << fmtNum(s.funds, 2) << '|' << fmtNum(s.etfs, 2) << '\n';
-    return true;
-}
-
-bool Portfolio::load(const std::string& path) {
+bool Portfolio::loadLegacyText(const std::string& path) {
     std::ifstream f(path);
     if (!f) return false;
     accounts.clear();

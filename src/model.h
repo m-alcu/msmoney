@@ -92,8 +92,11 @@ struct Portfolio {
     Snapshot makeSnapshot() const;   // today's allocation (deposits incl. accrued)
     void takeSnapshot();             // store it, replacing today's if it exists
 
+    // SQLite database (implemented in store.cpp)
     bool load(const std::string& path);
     bool save(const std::string& path) const;
+    // old '|'-separated msmoney.dat, only used to import it into the database
+    bool loadLegacyText(const std::string& path);
     void seed();   // sample data for first run
 };
 

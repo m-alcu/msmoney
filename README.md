@@ -2,7 +2,8 @@
 
 A small Microsoft Money-style personal finance manager written in C++17 with
 SDL3 and Dear ImGui (vendored in `src/vendor/imgui`, using the SDL3 +
-SDL_Renderer backends). Text uses the system DejaVu fonts when available,
+SDL_Renderer backends), with data kept in SQLite (amalgamation vendored in
+`src/vendor/sqlite`). Text uses the system DejaVu fonts when available,
 falling back to ImGui's built-in font.
 
 ![msmoney — Global Position view](assets/Screen.png)
@@ -34,10 +35,11 @@ falling back to ImGui's built-in font.
   snapshots below, where they can be deleted.
 - Accounts (including deposits) and assets can be deleted with their red
   *Delete* button; a confirmation dialog always asks first.
-- Data is saved automatically to `msmoney.dat` (plain text) in the working
-  directory, or in the folder set by `data_root` in `config.ini` (see
-  *Configuration*).
-  Delete the file to start over with sample data.
+- Data is saved automatically to a single SQLite database, `msmoney.db`, in
+  the working directory or in the folder set by `data_root` in `config.ini`
+  (see *Configuration*). It holds the portfolio and the cached daily price
+  histories of Finect-priced assets. Delete the file to start over with
+  sample data.
 
 ## Build
 
@@ -56,13 +58,13 @@ ctest --test-dir build --output-on-failure
 ## Configuration
 
 An optional `config.ini` in the working directory sets the folder where
-`msmoney.dat` is kept (e.g. a synced folder). `data_root` is a directory, not
-a file: the data file is always named `msmoney.dat` inside it, and the folder
+`msmoney.db` is kept (e.g. a synced folder). `data_root` is a directory, not
+a file: the database is always named `msmoney.db` inside it, and the folder
 must already exist. Lines starting with `#` or `;` are comments; `~/` expands
 to `$HOME` (or `%USERPROFILE%` on Windows when `HOME` is unset):
 
 ```ini
-# folder holding msmoney.dat (default: the working directory)
+# folder holding msmoney.db (default: the working directory)
 data_root = ~/Documents
 ```
 
@@ -76,15 +78,26 @@ On Windows, both `C:\tools\position` and `C:/tools/position` work.
 - In dialogs: `Tab` next field, `Enter` accept, `Esc` cancel.
   Decimal comma or point are both accepted in numbers.
 
-## File format
+## Data file
 
-`msmoney.dat` is line-based, `|`-separated:
+`msmoney.db` is a plain SQLite 3 database (`sqlite3 msmoney.db .schema`):
 
 ```
-ACCOUNT|id|name|type|initial|rate|since   (type: 0 cash, 1 bank, 2 deposit;
-                                           rate/since: deposit interest terms)
-TX|accountId|date|description|amount
-ASSET|id|name|type|units|avgPrice|price   (type: 0 stock, 1 fund)
-ATX|assetId|date|units|price              (trade: units > 0 buy, < 0 sell)
-SNAP|date|cash|bank|deposits|stocks|funds (Timeline snapshot, one per day)
+accounts(id, pos, name, type, initial, rate, since)   type: 0 cash, 1 bank, 2 deposit
+movements(account_id, pos, date, descr, amount)
+assets(id, pos, name, type, units, avg_price, price, isin, url,
+       equity_pct, long_fixed_pct, short_fixed_pct, commodity_pct, other_pct,
+       price_date)                                     type: 0 stock, 1 fund, 2 ETF
+trades(asset_id, pos, date, units, price)              units > 0 buy, < 0 sell
+snapshots(date, cash, bank, deposits, stocks, funds, etfs)   one per day
+price_history(key, date, price)                        key: the ISIN, alphanumerics only
+meta(key, value)                                       schema_version, next_id
 ```
+
+Each save rewrites the portfolio tables in one transaction; the default
+rollback journal is used, so at rest the data is exactly one file.
+
+**Upgrading from the text format:** on start-up, if `msmoney.db` doesn't exist
+but an old `msmoney.dat` does in the same folder, it is imported together with
+every `<ISIN>.dat` price-history file next to it. The old files are left in
+place and can be deleted once you're happy with the result.

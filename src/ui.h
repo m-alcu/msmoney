@@ -56,7 +56,7 @@ struct HistPoint {
 
 struct App {
     Portfolio pf;
-    std::string path = "msmoney.dat";
+    std::string path = "msmoney.db";  // SQLite database (store.h)
     int selAcc = 0;
     int selAsset = -1;
     int selTx = -1;    // movement pending deletion

@@ -16,14 +16,16 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "model.h"
+#include "store.h"
 #include "ui.h"
 
 // An optional config.ini in the working directory can set the folder that
-// holds msmoney.dat (e.g. a synced folder):
+// holds the msmoney.db SQLite database (e.g. a synced folder):
 //   data_root = /home/user/Documents
 // Lines starting with # or ; are comments; ~/ expands to $HOME (falling back
-// to %USERPROFILE% on Windows).
-static std::string dataPath() {
+// to %USERPROFILE% on Windows). Returns the folder, with a trailing separator,
+// or "" for the working directory.
+static std::string dataDir() {
     std::ifstream f("config.ini");
     std::string line;
     auto trim = [](std::string s) {
@@ -44,10 +46,10 @@ static std::string dataPath() {
                 if (home) val = home + val.substr(1);
             }
             if (val.back() != '/' && val.back() != '\\') val += '/';
-            return val + "msmoney.dat";
+            return val;
         }
     }
-    return "msmoney.dat";
+    return "";
 }
 
 int main() {
@@ -74,13 +76,16 @@ int main() {
     ImGui_ImplSDLRenderer3_Init(ren);
 
     App a;
-    a.path = dataPath();
+    std::string dir = dataDir();
+    a.path = dir + "msmoney.db";
+    std::string migrated;
+    bool didMigrate = migrateLegacyFiles(a.path, dir + "msmoney.dat", &migrated);
     if (!a.pf.load(a.path)) {
         a.pf.seed();
         a.pf.save(a.path);
         setStatus(a, "First run: created sample data in " + a.path);
     } else {
-        setStatus(a, "Loaded " + a.path);
+        setStatus(a, didMigrate ? migrated : "Loaded " + a.path);
     }
 
     // debug hooks for headless testing / screenshots

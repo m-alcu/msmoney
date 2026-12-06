@@ -7,5 +7,7 @@ build-asan/
 
 # personal finance data (created at runtime)
 msmoney.dat
+msmoney.db
+msmoney.db-journal
 config.ini
 imgui.ini

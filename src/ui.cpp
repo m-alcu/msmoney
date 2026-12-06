@@ -86,7 +86,7 @@ void drawUI(App& a) {
     ImGui::TextColored(C_DIM, "personal finances");
     ImGui::SameLine();
     {
-        // global actions: cache each Finect asset's price history to disk,
+        // global actions: store each Finect asset's price history in the database,
         // then record today's position for the Timeline chart
         float btnW = 120.0f, histW = 130.0f, gap = 8.0f;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x -
@@ -96,7 +96,7 @@ void drawUI(App& a) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip(
                 "Download each Finect-priced asset's full daily NAV history into\n"
-                "<data folder>/<ISIN>.dat, for assets that don't have one yet");
+                "the database, for assets that don't have one stored yet");
         ImGui::SameLine();
         bool existed = false;
         for (auto& s : a.pf.snapshots) existed |= s.date == todayStr();

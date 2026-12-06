@@ -1,77 +1,42 @@
 // The four views: Global Position, Movements, Investments, Timeline.
 #include <algorithm>
-#include <cctype>
 #include <cmath>
-#include <filesystem>
-#include <fstream>
 #include <optional>
 #include "quote.h"
+#include "store.h"
 #include "ui.h"
 
-// the folder msmoney.dat itself lives in - a.path is either a bare filename
-// (current directory) or <data_root>/msmoney.dat, per config.ini's data_root
-static std::string dataDir(const std::string& path) {
-    size_t pos = path.find_last_of("/\\");
-    return pos == std::string::npos ? std::string() : path.substr(0, pos + 1);
-}
-
-// an asset's ISIN as typed is free text (up to 16 chars); keep only what's
-// safe to use as a bare filename so a stray "/" or ".." in that field can't
-// write outside the data folder
-static std::string isinFilename(const std::string& isin) {
-    std::string out;
-    for (char c : isin)
-        if (std::isalnum((unsigned char)c)) out += c;
-    return out;
-}
-
-// downloads an asset's full daily NAV history from Finect and writes it to
-// `filePath` (one "date|price" line per day), overwriting whatever was there
-static bool writeFullHistory(const std::string& filePath, const std::string& url,
-                             std::string* error) {
+// downloads an asset's full daily NAV history from Finect and stores it in
+// the database under `key`, replacing whatever was there
+static bool writeFullHistory(const std::string& dbPath, const std::string& key,
+                             const std::string& url, std::string* error) {
     auto series = fetchHistoryFromFinect(url, "1990-01-01", error);
     if (!series) return false;
-    std::ofstream f(filePath);
-    if (!f) {
-        if (error) *error = "could not create " + filePath;
+    if (!replacePriceHistory(dbPath, key, *series)) {
+        if (error) *error = "could not write the price history to " + dbPath;
         return false;
     }
-    for (auto& [date, price] : *series) f << date << '|' << fmtNum(price, 4) << '\n';
     return true;
 }
 
-// keeps <data folder>/<ISIN>.dat in sync with a Finect asset's just-fetched
-// price: creates it from the full history if it's missing yet, otherwise
-// appends just the new (date, price) point - skipping it if that date is
-// already recorded, so this is safe to call after every fetch. Best-effort:
-// silently gives up on failure rather than failing the price fetch itself,
-// which has already succeeded by the time this runs.
+// keeps a Finect asset's stored price history in sync with its just-fetched
+// price: downloads the full history if there's none yet, otherwise adds just
+// the new (date, price) point - skipped if that date is already recorded, so
+// this is safe to call after every fetch. Best-effort: silently gives up on
+// failure rather than failing the price fetch itself, which has already
+// succeeded by the time this runs.
 static void updateFinectHistCache(App& a, const Asset& as) {
-    std::string file = isinFilename(as.isin);
-    if (file.empty()) return;
-    std::string filePath = dataDir(a.path) + file + ".dat";
-    if (!std::filesystem::exists(filePath)) {
+    std::string key = historyKey(as.isin);
+    if (key.empty()) return;
+    if (!hasPriceHistory(a.path, key)) {
         std::string error;
-        writeFullHistory(filePath, as.url, &error);
+        writeFullHistory(a.path, key, as.url, &error);
     } else {
-        std::string date = as.priceDate.empty() ? todayStr() : as.priceDate;
-        std::string marker = date + "|";
-        bool found = false;
-        std::ifstream in(filePath);
-        std::string line;
-        while (std::getline(in, line))
-            if (line.rfind(marker, 0) == 0) {
-                found = true;
-                break;
-            }
-        in.close();
-        if (!found) {
-            std::ofstream out(filePath, std::ios::app);
-            out << date << '|' << fmtNum(as.price, 4) << '\n';
-        }
+        addPricePoint(a.path, key, as.priceDate.empty() ? todayStr() : as.priceDate,
+                      as.price);
     }
     // the Hist Prices tab may have this asset's now-stale series cached in
-    // memory; drop it so it re-reads the file next time it's shown
+    // memory; drop it so it re-reads the database next time it's shown
     if (a.histLoadedAssetId == as.id) a.histLoadedAssetId = -1;
 }
 
@@ -83,8 +48,8 @@ static void updateFinectHistCache(App& a, const Asset& as) {
 // can resolve to a US listing priced in USD even for a EUR fund); any other
 // URL (including one containing "yahoo", or none at all) falls back to the
 // Yahoo lookup by ISIN. Both paths require an ISIN to be set. For a Finect
-// asset, the fetched point is also folded into its <ISIN>.dat price-history
-// cache (see updateFinectHistCache) - Yahoo-sourced assets aren't cached.
+// asset, the fetched point is also folded into its stored price history
+// (see updateFinectHistCache) - Yahoo-sourced assets aren't cached.
 // Returns true on success and fills msg with a summary of the outcome either
 // way.
 static bool fetchOnePrice(App& a, Asset& as, std::string& msg) {
@@ -146,25 +111,22 @@ static void fetchAllAssetPrices(App& a) {
 }
 
 // one-shot per asset: downloads its full daily NAV history from Finect into
-// <data folder>/<ISIN>.dat (one "date|price" line per day) so a later feature
-// can read it back without hitting the network again. Only assets priced via
-// a Finect URL are covered - Yahoo (the ISIN-only fallback) isn't queried for
-// history here. Never overwrites a file that's already there, so this is
-// safe to click repeatedly / on every launch.
+// the database so the Hist Prices tab can read it back without hitting the
+// network again. Only assets priced via a Finect URL are covered - Yahoo (the
+// ISIN-only fallback) isn't queried for history here. Never overwrites a
+// history that's already stored, so this is safe to click repeatedly.
 void exportPriceHistories(App& a) {
-    std::string dir = dataDir(a.path);
     int created = 0, skipped = 0;
     std::vector<std::string> failures;
     for (auto& as : a.pf.assets) {
-        std::string file = isinFilename(as.isin);
-        if (file.empty() || as.url.find("finect") == std::string::npos) continue;
-        std::string filePath = dir + file + ".dat";
-        if (std::filesystem::exists(filePath)) {
+        std::string key = historyKey(as.isin);
+        if (key.empty() || as.url.find("finect") == std::string::npos) continue;
+        if (hasPriceHistory(a.path, key)) {
             skipped++;
             continue;
         }
         std::string error;
-        if (!writeFullHistory(filePath, as.url, &error)) {
+        if (!writeFullHistory(a.path, key, as.url, &error)) {
             failures.push_back(as.name + ": " + error);
             continue;
         }
@@ -907,26 +869,9 @@ void tabTimeline(App& a) {
 
 // ---- hist prices tab ---------------------------------------------------------
 
-// reads a cached <ISIN>.dat file (date|price per line) written here or by the
-// Save Prices button
-static std::vector<HistPoint> loadHistFile(const std::string& path) {
-    std::vector<HistPoint> out;
-    std::ifstream f(path);
-    std::string line;
-    while (std::getline(f, line)) {
-        size_t bar = line.find('|');
-        if (bar == std::string::npos) continue;
-        try {
-            out.push_back({line.substr(0, bar), std::stod(line.substr(bar + 1))});
-        } catch (...) {
-        }
-    }
-    return out;
-}
-
 // makes sure a.histSeries holds `as`'s full price history, fetching it from
-// Finect (and caching it to <ISIN>.dat, same as Save Prices) the first time
-// an asset without a cache file is selected. No-op once loaded - this is a
+// Finect (and storing it in the database, same as Save Prices) the first time
+// an asset without a stored history is selected. No-op once loaded - this is a
 // blocking network call on a cache miss, so it must only run on selection
 // change, not every frame. a.histError is set instead on failure.
 static void loadHistSeries(App& a, Asset& as) {
@@ -934,11 +879,13 @@ static void loadHistSeries(App& a, Asset& as) {
     a.histLoadedAssetId = as.id;
     a.histSeries.clear();
     a.histError.clear();
-    std::string filePath = dataDir(a.path) + isinFilename(as.isin) + ".dat";
-    if (!std::filesystem::exists(filePath) && !writeFullHistory(filePath, as.url, &a.histError))
+    std::string key = historyKey(as.isin);
+    if (!hasPriceHistory(a.path, key) && !writeFullHistory(a.path, key, as.url, &a.histError))
         return;
-    a.histSeries = loadHistFile(filePath);
-    if (a.histSeries.empty()) a.histError = "No price history in " + filePath;
+    PriceSeries series;
+    loadPriceHistory(a.path, key, series);
+    for (auto& [date, price] : series) a.histSeries.push_back({date, price});
+    if (a.histSeries.empty()) a.histError = "No price history stored for " + as.isin;
 }
 
 void tabHistPrices(App& a) {

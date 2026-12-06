@@ -1,9 +1,12 @@
-// Unit tests for the pure model layer (model.h/model.cpp). No SDL, no ImGui:
-// build with just these two files and run; exit code 0 means all checks pass.
+// Unit tests for the model and SQLite storage layers (model.h, store.h). No
+// SDL, no ImGui; exit code 0 means all checks pass.
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include "model.h"
+#include "store.h"
 
 static int failed = 0;
 
@@ -111,7 +114,7 @@ static void testFormatting() {
 
 static void testSaveLoadRoundTrip() {
     Portfolio pf;
-    Account acc{1, "Cuenta|rara", AccountType::Bank, 100.0};  // '|' must be escaped
+    Account acc{1, "Cuenta|rara 'x'", AccountType::Bank, 100.0};  // stored verbatim
     acc.txs = {{"2026-01-05", "Salary", 1234.56}};
     pf.accounts = {acc};
     Asset as{2, "Stock A", AssetType::Stock, 0, 0, 12.5,
@@ -119,24 +122,77 @@ static void testSaveLoadRoundTrip() {
     as.recompute();
     pf.assets = {as};
     pf.snapshots = {{"2026-03-01", 1.11, 2.22, 3.33, 4.44, 5.55, 6.66}};
-    pf.nextId = 3;
+    pf.nextId = 7;  // ids 3..6 belonged to deleted records
 
-    std::string path = "model_tests_tmp.dat";
+    std::string path = "model_tests_tmp.db";
+    remove(path.c_str());
+    Portfolio missing;
+    check(!missing.load(path), "load fails when the database doesn't exist");
     check(pf.save(path), "save succeeds");
+    check(pf.save(path), "saving again overwrites cleanly");
     Portfolio in;
     check(in.load(path), "load succeeds");
-    remove(path.c_str());
 
     check(in.accounts.size() == 1 && in.assets.size() == 1 && in.snapshots.size() == 1,
           "record counts survive the round trip");
-    check(in.accounts[0].name == "Cuenta/rara", "'|' in names is replaced on save");
+    check(in.accounts[0].name == "Cuenta|rara 'x'", "names are stored verbatim");
     checkNear(in.accounts[0].balance(), 1334.56, "movements survive");
     checkNear(in.assets[0].units, 6, "units are recomputed from the trade history");
     checkNear(in.assets[0].realizedGain(), 4 * (11.0 - 10.0), "trade history survives");
     checkNear(in.snapshots[0].total(), 1.11 + 2.22 + 3.33 + 4.44 + 5.55 + 6.66,
               "snapshots survive");
     checkNear(in.snapshots[0].etfs, 6.66, "etfs column survives the round trip");
-    check(in.nextId == 3, "nextId is rebuilt as highest id + 1");
+    check(in.nextId == 7, "nextId survives, so deleted ids aren't re-used");
+
+    // price histories share the same file and are untouched by Portfolio::save
+    check(!hasPriceHistory(path, "IE00TEST0001"), "no history before storing one");
+    check(replacePriceHistory(path, "IE00TEST0001",
+                              {{"2026-01-02", 10.5}, {"2026-01-01", 10.0}}),
+          "history stored");
+    check(addPricePoint(path, "IE00TEST0001", "2026-01-03", 11.0), "point added");
+    check(addPricePoint(path, "IE00TEST0001", "2026-01-03", 99.0), "duplicate date ignored");
+    check(pf.save(path), "save after storing history");
+    PriceSeries ser;
+    check(loadPriceHistory(path, "IE00TEST0001", ser) && ser.size() == 3, "3 points");
+    check(ser.size() == 3 && ser[0].first == "2026-01-01" && ser[2].second == 11.0,
+          "history sorted by date, first value for a date kept");
+    check(historyKey("IE00 B4L5/..Y983") == "IE00B4L5Y983", "history key is alphanumeric");
+    remove(path.c_str());
+}
+
+static void testLegacyMigration() {
+    namespace fs = std::filesystem;
+    fs::path dir = "model_tests_legacy";
+    fs::remove_all(dir);
+    fs::create_directory(dir);
+    std::ofstream(dir / "msmoney.dat") << "# msmoney data file\n"
+                                          "ACCOUNT|1|Bank|1|100.00|0.000|\n"
+                                          "TX|1|2026-01-05|Salary|50.00\n"
+                                          "ASSET|2|Fund|1|0.0000|0.0000|12.0000|ES0000000001|"
+                                          "https://www.finect.com/x|60|40|0|0|0|2026-02-01\n"
+                                          "ATX|2|2026-01-02|10.0000|10.0000\n"
+                                          "SNAP|2026-03-01|1|2|3|4|5|6\n";
+    std::ofstream(dir / "ES0000000001.dat") << "2026-01-01|9.5000\n2026-01-02|10.0000\n";
+    std::ofstream(dir / "msmoney (Copy).dat") << "ACCOUNT|9|Stale|1|0|0|\n";
+    std::string db = (dir / "msmoney.db").string();
+    std::string summary;
+    check(migrateLegacyFiles(db, (dir / "msmoney.dat").string(), &summary), "migration runs");
+    check(!migrateLegacyFiles(db, (dir / "msmoney.dat").string(), &summary),
+          "migration runs only once");
+    Portfolio pf;
+    check(pf.load(db), "migrated database loads");
+    checkNear(pf.accounts.size() == 1 ? pf.accounts[0].balance() : -1, 150, "account migrated");
+    check(pf.assets.size() == 1 && pf.assets[0].priceDate == "2026-02-01" &&
+              pf.assets[0].longFixedPct == 40,
+          "asset fields migrated");
+    checkNear(pf.assets.empty() ? -1 : pf.assets[0].units, 10, "trades migrated");
+    checkNear(pf.snapshots.empty() ? -1 : pf.snapshots[0].etfs, 6, "snapshots migrated");
+    PriceSeries ser;
+    check(loadPriceHistory(db, "ES0000000001", ser) && ser.size() == 2, "history migrated");
+    check(!hasPriceHistory(db, "msmoney (Copy)") && !hasPriceHistory(db, "msmoney"),
+          "non-history .dat files skipped");
+    check(fs::exists(dir / "msmoney.dat"), "legacy file left in place");
+    fs::remove_all(dir);
 }
 
 int main() {
@@ -146,6 +202,7 @@ int main() {
     testPortfolioAndSnapshots();
     testFormatting();
     testSaveLoadRoundTrip();
+    testLegacyMigration();
     if (failed) {
         printf("%d check(s) FAILED\n", failed);
         return 1;
