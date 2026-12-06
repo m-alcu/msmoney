@@ -8,71 +8,6 @@
 #include "quote.h"
 #include "ui.h"
 
-// looks up one asset's price online and overwrites its price/NAV in place
-// (does not save or set status - callers do that, singly or batched). The
-// source is picked from the asset's URL rather than its type: a URL
-// containing "finect" is fetched from that Finect page (it reports the
-// fund's own trading currency, whereas the ISIN lookup through Yahoo Finance
-// can resolve to a US listing priced in USD even for a EUR fund); any other
-// URL (including one containing "yahoo", or none at all) falls back to the
-// Yahoo lookup by ISIN. Both paths require an ISIN to be set. Returns true
-// on success and fills msg with a summary of the outcome either way.
-static bool fetchOnePrice(Asset& as, std::string& msg) {
-    if (as.isin.empty()) {
-        msg = as.name + ": ISIN is not filled";
-        return false;
-    }
-    std::string error, currency, source, asOf;
-    std::optional<double> price;
-    if (as.url.find("finect") != std::string::npos) {
-        source = "Finect";
-        price = fetchPriceFromFinect(as.url, &error, &currency, &asOf);
-    } else {
-        source = "Yahoo";
-        price = fetchPriceByIsin(as.isin, &error, &currency, &asOf);
-    }
-    if (!price) {
-        msg = as.name + " via " + source + ": " + error;
-        return false;
-    }
-    as.price = *price;
-    as.priceDate = asOf.empty() ? todayStr() : asOf;
-    msg = as.name + " via " + source + ": " + fmtMoney(*price) +
-          (currency.empty() ? "" : " " + currency);
-    return true;
-}
-
-// fetches just the selected asset (Fetch item)
-static void fetchAssetPrice(App& a) {
-    if (a.selAsset < 0 || a.selAsset >= (int)a.pf.assets.size()) return;
-    std::string msg;
-    bool ok = fetchOnePrice(a.pf.assets[a.selAsset], msg);
-    if (ok) a.pf.save(a.path);
-    setStatus(a, (ok ? "Fetched " : "Fetch failed for ") + msg);
-}
-
-// fetches every asset that has an ISIN set (Fetch all); assets without one
-// are silently skipped rather than counted as failures
-static void fetchAllAssetPrices(App& a) {
-    int ok = 0;
-    std::vector<std::string> failures;
-    for (auto& as : a.pf.assets) {
-        if (as.isin.empty()) continue;
-        std::string msg;
-        if (fetchOnePrice(as, msg))
-            ok++;
-        else
-            failures.push_back(msg);
-    }
-    if (ok > 0) a.pf.save(a.path);
-    std::string status = "Fetched " + std::to_string(ok) + " asset" + (ok == 1 ? "" : "s");
-    if (!failures.empty()) {
-        status += ", " + std::to_string(failures.size()) + " failed: ";
-        for (size_t i = 0; i < failures.size(); i++) status += (i ? "; " : "") + failures[i];
-    }
-    setStatus(a, status);
-}
-
 // the folder msmoney.dat itself lives in - a.path is either a bare filename
 // (current directory) or <data_root>/msmoney.dat, per config.ini's data_root
 static std::string dataDir(const std::string& path) {
@@ -88,6 +23,126 @@ static std::string isinFilename(const std::string& isin) {
     for (char c : isin)
         if (std::isalnum((unsigned char)c)) out += c;
     return out;
+}
+
+// downloads an asset's full daily NAV history from Finect and writes it to
+// `filePath` (one "date|price" line per day), overwriting whatever was there
+static bool writeFullHistory(const std::string& filePath, const std::string& url,
+                             std::string* error) {
+    auto series = fetchHistoryFromFinect(url, "1990-01-01", error);
+    if (!series) return false;
+    std::ofstream f(filePath);
+    if (!f) {
+        if (error) *error = "could not create " + filePath;
+        return false;
+    }
+    for (auto& [date, price] : *series) f << date << '|' << fmtNum(price, 4) << '\n';
+    return true;
+}
+
+// keeps <data folder>/<ISIN>.dat in sync with a Finect asset's just-fetched
+// price: creates it from the full history if it's missing yet, otherwise
+// appends just the new (date, price) point - skipping it if that date is
+// already recorded, so this is safe to call after every fetch. Best-effort:
+// silently gives up on failure rather than failing the price fetch itself,
+// which has already succeeded by the time this runs.
+static void updateFinectHistCache(App& a, const Asset& as) {
+    std::string file = isinFilename(as.isin);
+    if (file.empty()) return;
+    std::string filePath = dataDir(a.path) + file + ".dat";
+    if (!std::filesystem::exists(filePath)) {
+        std::string error;
+        writeFullHistory(filePath, as.url, &error);
+    } else {
+        std::string date = as.priceDate.empty() ? todayStr() : as.priceDate;
+        std::string marker = date + "|";
+        bool found = false;
+        std::ifstream in(filePath);
+        std::string line;
+        while (std::getline(in, line))
+            if (line.rfind(marker, 0) == 0) {
+                found = true;
+                break;
+            }
+        in.close();
+        if (!found) {
+            std::ofstream out(filePath, std::ios::app);
+            out << date << '|' << fmtNum(as.price, 4) << '\n';
+        }
+    }
+    // the Hist Prices tab may have this asset's now-stale series cached in
+    // memory; drop it so it re-reads the file next time it's shown
+    if (a.histLoadedAssetId == as.id) a.histLoadedAssetId = -1;
+}
+
+// looks up one asset's price online and overwrites its price/NAV in place
+// (does not save or set status - callers do that, singly or batched). The
+// source is picked from the asset's URL rather than its type: a URL
+// containing "finect" is fetched from that Finect page (it reports the
+// fund's own trading currency, whereas the ISIN lookup through Yahoo Finance
+// can resolve to a US listing priced in USD even for a EUR fund); any other
+// URL (including one containing "yahoo", or none at all) falls back to the
+// Yahoo lookup by ISIN. Both paths require an ISIN to be set. For a Finect
+// asset, the fetched point is also folded into its <ISIN>.dat price-history
+// cache (see updateFinectHistCache) - Yahoo-sourced assets aren't cached.
+// Returns true on success and fills msg with a summary of the outcome either
+// way.
+static bool fetchOnePrice(App& a, Asset& as, std::string& msg) {
+    if (as.isin.empty()) {
+        msg = as.name + ": ISIN is not filled";
+        return false;
+    }
+    std::string error, currency, source, asOf;
+    std::optional<double> price;
+    bool isFinect = as.url.find("finect") != std::string::npos;
+    if (isFinect) {
+        source = "Finect";
+        price = fetchPriceFromFinect(as.url, &error, &currency, &asOf);
+    } else {
+        source = "Yahoo";
+        price = fetchPriceByIsin(as.isin, &error, &currency, &asOf);
+    }
+    if (!price) {
+        msg = as.name + " via " + source + ": " + error;
+        return false;
+    }
+    as.price = *price;
+    as.priceDate = asOf.empty() ? todayStr() : asOf;
+    if (isFinect) updateFinectHistCache(a, as);
+    msg = as.name + " via " + source + ": " + fmtMoney(*price) +
+          (currency.empty() ? "" : " " + currency);
+    return true;
+}
+
+// fetches just the selected asset (Fetch item)
+static void fetchAssetPrice(App& a) {
+    if (a.selAsset < 0 || a.selAsset >= (int)a.pf.assets.size()) return;
+    std::string msg;
+    bool ok = fetchOnePrice(a, a.pf.assets[a.selAsset], msg);
+    if (ok) a.pf.save(a.path);
+    setStatus(a, (ok ? "Fetched " : "Fetch failed for ") + msg);
+}
+
+// fetches every asset that has an ISIN set (Fetch all); assets without one
+// are silently skipped rather than counted as failures
+static void fetchAllAssetPrices(App& a) {
+    int ok = 0;
+    std::vector<std::string> failures;
+    for (auto& as : a.pf.assets) {
+        if (as.isin.empty()) continue;
+        std::string msg;
+        if (fetchOnePrice(a, as, msg))
+            ok++;
+        else
+            failures.push_back(msg);
+    }
+    if (ok > 0) a.pf.save(a.path);
+    std::string status = "Fetched " + std::to_string(ok) + " asset" + (ok == 1 ? "" : "s");
+    if (!failures.empty()) {
+        status += ", " + std::to_string(failures.size()) + " failed: ";
+        for (size_t i = 0; i < failures.size(); i++) status += (i ? "; " : "") + failures[i];
+    }
+    setStatus(a, status);
 }
 
 // one-shot per asset: downloads its full daily NAV history from Finect into
@@ -109,17 +164,10 @@ void exportPriceHistories(App& a) {
             continue;
         }
         std::string error;
-        auto series = fetchHistoryFromFinect(as.url, "1990-01-01", &error);
-        if (!series) {
+        if (!writeFullHistory(filePath, as.url, &error)) {
             failures.push_back(as.name + ": " + error);
             continue;
         }
-        std::ofstream f(filePath);
-        if (!f) {
-            failures.push_back(as.name + ": could not create " + filePath);
-            continue;
-        }
-        for (auto& [date, price] : *series) f << date << '|' << fmtNum(price, 4) << '\n';
         created++;
     }
     std::string status = "Saved " + std::to_string(created) + " price histor" +
@@ -887,16 +935,8 @@ static void loadHistSeries(App& a, Asset& as) {
     a.histSeries.clear();
     a.histError.clear();
     std::string filePath = dataDir(a.path) + isinFilename(as.isin) + ".dat";
-    if (!std::filesystem::exists(filePath)) {
-        std::string error;
-        auto series = fetchHistoryFromFinect(as.url, "1990-01-01", &error);
-        if (!series) {
-            a.histError = error;
-            return;
-        }
-        std::ofstream f(filePath);
-        for (auto& [date, price] : *series) f << date << '|' << fmtNum(price, 4) << '\n';
-    }
+    if (!std::filesystem::exists(filePath) && !writeFullHistory(filePath, as.url, &a.histError))
+        return;
     a.histSeries = loadHistFile(filePath);
     if (a.histSeries.empty()) a.histError = "No price history in " + filePath;
 }
